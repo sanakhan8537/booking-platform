@@ -5,6 +5,7 @@ import { supabase } from '@/lib/supabase'
 import { VendorContext, type Vendor, type Cat } from '@/lib/vendorContext'
 import {
   GridIcon,
+  BuildingIcon,
   UserIcon,
   CalendarIcon,
   UsersIcon,
@@ -37,6 +38,7 @@ const titles: Record<string, string> = {
   '/dashboard/profile': 'Business profile',
   '/dashboard/bookings': 'Bookings',
   '/dashboard/customers': 'Customers',
+  '/dashboard/services': 'Services',
 }
 
 const statusPill: Record<string, string> = {
@@ -128,6 +130,19 @@ export default function VendorShell({ children }: { children: ReactNode }) {
 
   const isActive = (href: string) =>
     href === '/dashboard' ? pathname === '/dashboard' : pathname.startsWith(href)
+    const bt = vendor?.categories?.booking_type
+  const serviceLabel = rootSlug === 'cinema-hall' ? 'Shows' : bt === 'SEAT' ? 'Buses' : 'Rooms'
+  const navGroups =
+    bt === 'SEAT' || bt === 'ROOM'
+      ? [
+          groups[0],
+          {
+            title: 'Services',
+            items: [{ href: '/dashboard/services', label: serviceLabel, icon: BuildingIcon }],
+          },
+          groups[1],
+        ]
+      : groups
 
   if (loading) {
     return <div className="flex min-h-screen items-center justify-center bg-[#f7f9fc]">Loading...</div>
@@ -190,7 +205,7 @@ export default function VendorShell({ children }: { children: ReactNode }) {
           </a>
 
           <nav className="flex-1 space-y-5 overflow-y-auto px-3 pb-4">
-            {groups.map((g) => (
+            {navGroups.map((g) => (
               <div key={g.title}>
                 <p className="mb-1 px-3 text-[11px] font-bold uppercase tracking-wider text-gray-400">
                   {g.title}
