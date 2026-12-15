@@ -66,11 +66,13 @@ export default function AdminBookingsPage() {
         supabase
           .from('bookings')
           .select('id, booking_date, slot_start, customer_name, customer_mobile, status, created_at, vendors(name)')
+                    .in('status', ['booked', 'cancelled'])
           .order('created_at', { ascending: false })
           .limit(300),
         supabase
           .from('seat_bookings')
           .select('id, travel_date, seat_number, customer_name, customer_mobile, status, created_at, vehicle_id, vehicles(name, route, vendors(name))')
+                    .in('status', ['booked', 'cancelled'])
           .order('created_at', { ascending: false })
           .limit(500),
         supabase

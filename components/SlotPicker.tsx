@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'react'
 import { supabase } from '@/lib/supabase'
 import { useProfile } from '@/lib/useProfile'
+import PaymentModal from '@/components/PaymentModal'
 
 type Props = {
   vendorId: number
@@ -10,6 +11,8 @@ type Props = {
   slotMinutes: number
 }
 
+type Hold = { id: number; amount: number; seconds: number; slot: string }
+
 const toMin = (t: string) => {
   const [h, m] = t.split(':').map(Number)
   return h * 60 + m
@@ -17,14 +20,24 @@ const toMin = (t: string) => {
 const toStr = (m: number) =>
   String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0')
 
+const holdErrors: Record<string, string> = {
+  login_required: 'Please log in to book this slot.',
+  slot_taken: 'This slot was just taken by someone else. Please choose another.',
+  past: 'This time has already passed. Please choose another slot.',
+  invalid_slot: 'This slot is not available.',
+  not_found: 'This business is not available for booking.',
+}
+
 export default function SlotPicker({ vendorId, openTime, closeTime, slotMinutes }: Props) {
   const { profile, loading } = useProfile()
   const today = new Date().toLocaleDateString('en-CA') // YYYY-MM-DD
   const [date, setDate] = useState(today)
   const [booked, setBooked] = useState<string[]>([])
   const [selected, setSelected] = useState<string | null>(null)
-  const [msg, setMsg] = useState('')
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [refresh, setRefresh] = useState(0)
+  const [hold, setHold] = useState<Hold | null>(null)
+  const [working, setWorking] = useState(false)
 
   useEffect(() => {
     async function load() {
@@ -45,28 +58,64 @@ export default function SlotPicker({ vendorId, openTime, closeTime, slotMinutes 
   const now = new Date()
   const nowMin = now.getHours() * 60 + now.getMinutes()
 
+  // step 1: hold the slot, then open the payment popup
   async function book() {
     if (!selected || !profile) return
     if (!profile.full_name || !profile.mobile) {
-      setMsg('Your profile is missing a name or mobile number.')
+      setMsg({ ok: false, text: 'Your profile is missing a name or mobile number.' })
       return
     }
-    const { error } = await supabase.from('bookings').insert({
-      vendor_id: vendorId,
-      booking_date: date,
-      slot_start: selected,
-      customer_name: profile.full_name,
-      customer_mobile: profile.mobile,
+    setMsg(null)
+    setWorking(true)
+    const { data, error } = await supabase.rpc('hold_slot', {
+      p_vendor: vendorId,
+      p_date: date,
+      p_slot: selected,
     })
-    if (error) {
-      setMsg(
-        error.code === '23505'
-          ? 'This slot was just booked by someone else. Please choose another.'
-          : 'Something went wrong. Please try again.'
-      )
-    } else {
-      setMsg(`Booking confirmed: ${date}, ${selected}`)
+    setWorking(false)
+
+    if (error || !data?.ok) {
+      setMsg({ ok: false, text: holdErrors[data?.error] ?? `Something went wrong: ${error?.message ?? data?.error ?? 'unknown error'}` })
+      setSelected(null)
+      setRefresh((r) => r + 1)
+      return
     }
+    setHold({ id: data.id, amount: data.amount, seconds: data.seconds, slot: selected })
+    setRefresh((r) => r + 1)
+  }
+
+  // step 2: the demo payment
+  async function pay(method: string) {
+    if (!hold) return { ok: false, message: 'No active hold.' }
+    const { data, error } = await supabase.rpc('pay_booking', {
+      p_kind: 'slot',
+      p_id: hold.id,
+      p_method: method,
+    })
+    if (error || !data?.ok) {
+      return {
+        ok: false,
+        message:
+          data?.error === 'hold_expired'
+            ? 'Your hold expired. Please select the slot again.'
+            : 'Payment could not be completed. Please try again.',
+      }
+    }
+    return { ok: true }
+  }
+
+  function finished() {
+    if (hold) {
+      setMsg({ ok: true, text: `Booking confirmed: ${date}, ${hold.slot}. You can see it in My Bookings.` })
+    }
+    setHold(null)
+    setSelected(null)
+    setRefresh((r) => r + 1)
+  }
+
+  async function closeModal() {
+    if (hold) await supabase.rpc('release_hold', { p_kind: 'slot', p_id: hold.id })
+    setHold(null)
     setSelected(null)
     setRefresh((r) => r + 1)
   }
@@ -78,7 +127,7 @@ export default function SlotPicker({ vendorId, openTime, closeTime, slotMinutes 
         type="date"
         min={today}
         value={date}
-        onChange={(e) => { setDate(e.target.value); setSelected(null); setMsg('') }}
+        onChange={(e) => { setDate(e.target.value); setSelected(null); setMsg(null) }}
         className="mt-1 mb-4 w-full rounded border px-3 py-2"
       />
 
@@ -102,7 +151,7 @@ export default function SlotPicker({ vendorId, openTime, closeTime, slotMinutes 
             <button
               key={s}
               disabled={isBooked || isPast}
-              onClick={() => { setSelected(s); setMsg('') }}
+              onClick={() => { setSelected(s); setMsg(null) }}
               className={`rounded px-1 py-2 text-xs font-medium ${style}`}
             >
               {label}
@@ -111,7 +160,7 @@ export default function SlotPicker({ vendorId, openTime, closeTime, slotMinutes 
         })}
       </div>
 
-      {selected && !loading && (
+      {selected && !loading && !hold && (
         <div className="mt-4 space-y-2">
           <p className="text-sm font-medium">Slot: {selected}</p>
           {profile ? (
@@ -119,8 +168,12 @@ export default function SlotPicker({ vendorId, openTime, closeTime, slotMinutes 
               <p className="text-sm text-gray-600">
                 Booking as {profile.full_name} ({profile.mobile})
               </p>
-              <button onClick={book} className="w-full rounded bg-blue-600 py-2 text-white">
-                Book
+              <button
+                onClick={book}
+                disabled={working}
+                className="w-full rounded bg-blue-600 py-2 text-white disabled:opacity-60"
+              >
+                {working ? 'Holding your slot...' : 'Continue to payment'}
               </button>
             </>
           ) : (
@@ -132,7 +185,23 @@ export default function SlotPicker({ vendorId, openTime, closeTime, slotMinutes 
         </div>
       )}
 
-      {msg && <p className="mt-3 text-sm font-medium text-blue-700">{msg}</p>}
+      {msg && (
+        <p className={`mt-3 text-sm font-medium ${msg.ok ? 'text-green-700' : 'text-red-600'}`}>
+          {msg.text}
+        </p>
+      )}
+
+      {hold && (
+        <PaymentModal
+          title="Appointment booking"
+          subtitle={`${date} at ${hold.slot}`}
+          amount={hold.amount}
+          seconds={hold.seconds}
+          onPay={pay}
+          onFinished={finished}
+          onClose={closeModal}
+        />
+      )}
     </div>
   )
 }
