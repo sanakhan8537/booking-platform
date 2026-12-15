@@ -78,6 +78,7 @@ export default function AdminBookingsPage() {
         supabase
           .from('room_bookings')
           .select('id, check_in, check_out, guests, customer_name, customer_mobile, status, created_at, rooms(name, vendors(name))')
+                    .in('status', ['booked', 'cancelled'])
           .order('created_at', { ascending: false })
           .limit(300),
       ])

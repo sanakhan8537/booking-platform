@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'react'
 import { supabase } from '@/lib/supabase'
 import { useProfile } from '@/lib/useProfile'
+import PaymentModal from '@/components/PaymentModal'
 
 type Room = {
   id: number
@@ -10,6 +11,16 @@ type Room = {
   max_guests: number
   price: number
   description: string | null
+}
+
+type Hold = { id: number; amount: number; seconds: number; roomName: string; nights: number }
+
+const holdErrors: Record<string, string> = {
+  login_required: 'Please log in to book a room.',
+  sold_out: 'Sorry, this room type just sold out for your dates.',
+  invalid_dates: 'Please choose valid dates (up to 30 nights).',
+  too_many_guests: 'This room cannot fit that many guests.',
+  not_found: 'This room is not available for booking.',
 }
 
 const addDays = (date: string, n: number) => {
@@ -25,8 +36,10 @@ export default function RoomPicker({ rooms }: { rooms: Room[] }) {
   const [checkOut, setCheckOut] = useState(addDays(today, 1))
   const [guests, setGuests] = useState(2)
   const [left, setLeft] = useState<Record<number, number>>({})
-  const [msg, setMsg] = useState('')
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
   const [refresh, setRefresh] = useState(0)
+  const [hold, setHold] = useState<Hold | null>(null)
+  const [working, setWorking] = useState<number | null>(null)
 
   const nights = Math.round(
     (new Date(checkOut).getTime() - new Date(checkIn).getTime()) / 86400000
@@ -54,29 +67,69 @@ export default function RoomPicker({ rooms }: { rooms: Room[] }) {
   function changeCheckIn(value: string) {
     setCheckIn(value)
     if (checkOut <= value) setCheckOut(addDays(value, 1))
-    setMsg('')
+    setMsg(null)
   }
 
-  async function book(roomId: number) {
-    setMsg('')
-    const { data, error } = await supabase.rpc('book_room', {
-      p_room: roomId,
+  // step 1: hold the room, then open the payment popup
+  async function book(room: Room) {
+    setMsg(null)
+    setWorking(room.id)
+    const { data, error } = await supabase.rpc('hold_room', {
+      p_room: room.id,
       p_check_in: checkIn,
       p_check_out: checkOut,
       p_guests: guests,
     })
-    if (error) {
-      setMsg('Something went wrong. Please try again.')
+    setWorking(null)
+
+    if (error || !data?.ok) {
+      setMsg({ ok: false, text: holdErrors[data?.error] ?? 'Something went wrong. Please try again.' })
+      setRefresh((r) => r + 1)
       return
     }
-    const messages: Record<string, string> = {
-      ok: `Booking confirmed: ${checkIn} to ${checkOut} (${nights} night${nights > 1 ? 's' : ''})`,
-      sold_out: 'Sorry, this room type just sold out for your dates.',
-      login_required: 'Please log in to book a room.',
-      invalid_dates: 'Please choose valid dates.',
-      too_many_guests: 'This room cannot fit that many guests.',
+    setHold({
+      id: data.id,
+      amount: data.amount,
+      seconds: data.seconds,
+      roomName: room.name,
+      nights: data.nights,
+    })
+    setRefresh((r) => r + 1)
+  }
+
+  // step 2: the demo payment
+  async function pay(method: string) {
+    if (!hold) return { ok: false, message: 'No active hold.' }
+    const { data, error } = await supabase.rpc('pay_room_booking', {
+      p_id: hold.id,
+      p_method: method,
+    })
+    if (error || !data?.ok) {
+      return {
+        ok: false,
+        message:
+          data?.error === 'hold_expired'
+            ? 'Your hold expired. Please select the room again.'
+            : 'Payment could not be completed. Please try again.',
+      }
     }
-    setMsg(messages[data as string] ?? 'Something went wrong. Please try again.')
+    return { ok: true }
+  }
+
+  function finished() {
+    if (hold) {
+      setMsg({
+        ok: true,
+        text: `Booking confirmed: ${checkIn} to ${checkOut} (${hold.nights} night${hold.nights > 1 ? 's' : ''}). You can see it in My Bookings.`,
+      })
+    }
+    setHold(null)
+    setRefresh((r) => r + 1)
+  }
+
+  async function closeModal() {
+    if (hold) await supabase.rpc('release_room_hold', { p_id: hold.id })
+    setHold(null)
     setRefresh((r) => r + 1)
   }
 
@@ -98,7 +151,7 @@ export default function RoomPicker({ rooms }: { rooms: Room[] }) {
         type="date"
         min={addDays(checkIn, 1)}
         value={checkOut}
-        onChange={(e) => { setCheckOut(e.target.value); setMsg('') }}
+        onChange={(e) => { setCheckOut(e.target.value); setMsg(null) }}
         className={input}
       />
 
@@ -146,11 +199,15 @@ export default function RoomPicker({ rooms }: { rooms: Room[] }) {
               {!loading && (
                 profile ? (
                   <button
-                    onClick={() => book(r.id)}
-                    disabled={soldOut || tooMany || nights < 1}
+                    onClick={() => book(r)}
+                    disabled={soldOut || tooMany || nights < 1 || working !== null || !!hold}
                     className="mt-2 w-full rounded bg-blue-600 py-2 text-sm text-white disabled:bg-gray-300"
                   >
-                    {tooMany ? `Fits up to ${r.max_guests} guests` : 'Book this room'}
+                    {tooMany
+                      ? `Fits up to ${r.max_guests} guests`
+                      : working === r.id
+                      ? 'Holding your room...'
+                      : 'Book this room'}
                   </button>
                 ) : (
                   <p className="mt-2 text-sm">
@@ -164,7 +221,23 @@ export default function RoomPicker({ rooms }: { rooms: Room[] }) {
         })}
       </div>
 
-      {msg && <p className="mt-3 text-sm font-medium text-blue-700">{msg}</p>}
+      {msg && (
+        <p className={`mt-3 text-sm font-medium ${msg.ok ? 'text-green-700' : 'text-red-600'}`}>
+          {msg.text}
+        </p>
+      )}
+
+      {hold && (
+        <PaymentModal
+          title={hold.roomName}
+          subtitle={`${checkIn} to ${checkOut} · ${hold.nights} night${hold.nights > 1 ? 's' : ''}`}
+          amount={hold.amount}
+          seconds={hold.seconds}
+          onPay={pay}
+          onFinished={finished}
+          onClose={closeModal}
+        />
+      )}
     </div>
   )
 }
